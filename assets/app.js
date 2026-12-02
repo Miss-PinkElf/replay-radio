@@ -6621,7 +6621,9 @@
       return '<div class="rc-file"><span class="nm" title="' + esc(x.file) + '">'
         + esc(x.file) + '</span><span class="sz">' + rcSize(x.size) + '</span>'
         + '<span class="tm">' + esc(rcStamp(x.mtime)) + '</span>'
-        + '<span class="op"><button class="rc-mini" type="button" data-reveal="'
+        + '<span class="op"><button class="rc-mini" type="button" data-replay="'
+        + esc(x.file) + '">回放</button>'
+        + '<button class="rc-mini" type="button" data-reveal="'
         + esc(x.path || '') + '">定位</button></span></div>';
     }).join('');
   }
@@ -7061,22 +7063,20 @@
     });
     if (el.rcFiles) {
       el.rcFiles.addEventListener('click', function (e) {
+        var rpBtn = e.target.closest ? e.target.closest('[data-replay]') : null;
+        if (rpBtn) { rpOpen(rpBtn.getAttribute('data-replay')); return; }
         var b = e.target.closest ? e.target.closest('[data-reveal]') : null;
         if (!b) return;
         rcPost('/api/recorder/reveal', { path: b.getAttribute('data-reveal') });
       });
     }
     if (el.rcPick) el.rcPick.addEventListener('click', function () {
-      fetch('/api/recorder/pick', { method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: '{}' })
-        .then(function (r) { return r.json(); })
-        .then(function (d) {
-          if (d && d.dir) {
-            if (el.rcDir) el.rcDir.value = d.dir;
-            rcSaveSettings({ dir: d.dir }, 'dir');
-          }
-        }).catch(function (e) { pvToast('选目录失败：' + e); });
+      /* 走网页内的目录选择器（见 fsOpen 的注释：原生对话框在工作线程里弹不出来）。
+         选完才写回输入框并保存，取消则什么都不变。 */
+      fsOpen((el.rcDir && el.rcDir.value) || '', function (p) {
+        if (el.rcDir) el.rcDir.value = p;
+        rcSaveSettings({ dir: p }, 'dir');
+      });
     });
   }
 
@@ -7300,19 +7300,12 @@
   function pickClipDir() {
     var inp = document.getElementById('clip-dir');
     if (!inp) return;
-    clipNote('请在弹窗里选择保存位置…');
-    postJSON('/api/clip/pick', { initial: inp.value || '' }).then(function (d) {
-      if (d && d.dir) {
-        inp.value = d.dir;
-        store.set('xl_clip_dir', d.dir);
-        clipNote('');
-      } else if (d && d.error) {
-        clipNote(d.error + '（可直接在上面的输入框里输入路径）');
-        inp.focus();
-      } else {
-        clipNote('已取消');
-      }
-    }).catch(function () { clipNote('打开文件夹选择器失败，请直接输入路径'); });
+    clipNote('');
+    fsOpen(inp.value || '', function (p) {
+      inp.value = p;
+      store.set('xl_clip_dir', p);
+      clipNote('');
+    });
   }
 
   function saveClips() {
@@ -8690,6 +8683,58 @@
      探测与保存复用设置页那两个接口，后端不用为这里新增任何东西。 */
   var PICK_KEY = 'xl_picked';
 
+  /* 首次启动扫码登录（v1.9.43）：独立的二维码状态，不走全局登录弹窗 ——
+     那个弹窗在 onboard 全屏层下面，点不到。登录成功后展开关注列表供批量添加。 */
+  var obQrTimer = null;
+  function obLoginStart(openBulk) {
+    var box = document.getElementById('ob-login-box');
+    var qr = document.getElementById('ob-login-qr');
+    var status = document.getElementById('ob-login-status');
+    if (!box || !qr || !status) return;
+    box.hidden = false;
+    qr.innerHTML = '';
+    status.textContent = '正在获取二维码…';
+    fetch('/api/status?refresh=1').then(function (r) { return r.json(); }).then(function (st) {
+      if (st && st.logged) {
+        status.textContent = '已登录：' + (st.uname || ('UID ' + (st.mid || '')));
+        setTimeout(openBulk, 300);
+        return;
+      }
+      fetch('/api/login/qrcode').then(function (r) { return r.json(); }).then(function (d) {
+        if (d.error) { status.textContent = '获取二维码失败：' + d.error; return; }
+        try {
+          new QRCode(qr, {text: d.url, width: 152, height: 152,
+            correctLevel: QRCode.CorrectLevel.M});
+        } catch (e) { status.textContent = '二维码渲染失败：' + e.message; return; }
+        status.textContent = '用 B 站手机 App 扫码登录';
+        if (obQrTimer) clearInterval(obQrTimer);
+        obQrTimer = setInterval(function () {
+          fetch('/api/login/poll?key=' + encodeURIComponent(d.key))
+            .then(function (r) { return r.json(); })
+            .then(function (s) {
+              if (s.error) { status.textContent = s.error; return; }
+              if (s.code === 0) {
+                clearInterval(obQrTimer); obQrTimer = null;
+                status.textContent = '登录成功，正在读取关注列表…';
+                /* 只刷新「登录态缓存」，不要调 refreshLiveCred —— 那是直播间发弹幕卡片的
+                   UI，首屏根本没渲染（el 里没有这些节点），调了只会在控制台留一串报错。
+                   进主界面时 initMain 会自己再刷一次。 */
+                try { refreshStatus(true); } catch (e) { /* 首屏 el 未就绪，忽略 */ }
+                setTimeout(openBulk, 400);
+              } else if (s.code === 86090) {
+                status.textContent = '已扫码，请在手机上点确认';
+              } else if (s.code === 86038) {
+                status.textContent = '二维码已失效，点按钮重新获取';
+                clearInterval(obQrTimer); obQrTimer = null;
+              } else {
+                status.textContent = '等待扫码…';
+              }
+            }).catch(function () { /* 网络抖动忽略 */ });
+        }, 2000);
+      }).catch(function (e) { status.textContent = '获取二维码出错：' + e.message; });
+    }).catch(function () { status.textContent = '读取登录状态失败'; });
+  }
+
   function showPicker(empty) {
     hideBootVeil();                 // 选择页自己就是首屏，加载动画该收了
     var box = document.getElementById('onboard');
@@ -8983,15 +9028,28 @@
 
     renderCards(STATIONS || []);
     bulkBind();
+    function openBulk() {
+      if (!bulkBox) return;
+      var wasHidden = bulkBox.hidden;
+      form.hidden = false;              // 空态首屏表单还没展开，登录后直接展开
+      bulkBox.hidden = false;
+      form.classList.add('bulk-open');
+      if (bulkTgl) bulkTgl.textContent = '收起关注列表';
+      bulkLoad(wasHidden ? true : false);   // 刚登录 → 强制重读名单
+    }
     if (bulkTgl && bulkBox) {
       bulkTgl.onclick = function () {
-        var open = bulkBox.hidden;
-        bulkBox.hidden = !open;
-        form.classList.toggle('bulk-open', open);
-        bulkTgl.textContent = open ? '收起关注列表' : '从关注列表批量添加 →';
-        if (open) bulkLoad(false);
+        if (!bulkBox.hidden) {
+          bulkBox.hidden = true;
+          form.classList.remove('bulk-open');
+          bulkTgl.textContent = '从关注列表批量添加 →';
+        } else {
+          openBulk();
+        }
       };
     }
+    var obLoginBtn = document.getElementById('ob-login-open');
+    if (obLoginBtn) obLoginBtn.onclick = function () { obLoginStart(openBulk); };
     if (bulkFilter) {
       bulkFilter.oninput = function () {
         bulk.filter = bulkFilter.value || '';
@@ -15381,8 +15439,186 @@
     }
   }
 
+  /* ---------------------------------------------------------- 录制回放（v1.9.43）
+     本地 FLV 用 mpegts.js 播，同名 XML 弹幕由 /api/recorder/danmu 解析成 JSON，
+     按 p 字段第一项（相对秒数）对齐。弹幕只在当前时间附近显示，seek 时重置。 */
+  var rp = {player: null, list: [], cursor: 0, active: [], timer: 0, name: '', lane: 0};
+  function rpClose() {
+    if (rp.timer) { clearInterval(rp.timer); rp.timer = 0; }
+    if (rp.player) { try { rp.player.destroy(); } catch (e) {} rp.player = null; }
+    var v = document.getElementById('rp-video');
+    if (v) { try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {} }
+    var box = document.getElementById('rp-danmu');
+    if (box) box.innerHTML = '';
+    var m = document.getElementById('rp-mask');
+    if (m) m.hidden = true;
+  }
+  function rpOpen(name) {
+    var m = document.getElementById('rp-mask');
+    var v = document.getElementById('rp-video');
+    var st = document.getElementById('rp-state');
+    var nm = document.getElementById('rp-name');
+    if (!m || !v || !st) return;
+    rpClose();
+    rp.name = name;
+    if (nm) nm.textContent = name;
+    m.hidden = false;
+    st.textContent = '正在读取弹幕…';
+    fetch('/api/recorder/danmu?file=' + encodeURIComponent(name))
+      .then(function (r) { return r.json().then(function (d) { return {ok: r.ok, d: d}; }); })
+      .then(function (x) {
+        if (!x.ok || !x.d || x.d.error) {
+          st.textContent = '弹幕读取失败：' + ((x.d && x.d.error) || '未知错误');
+        } else {
+          rp.list = x.d.danmu || [];
+          rp.cursor = 0;
+          st.textContent = '弹幕 ' + rp.list.length + ' 条；本地录像回放中';
+        }
+        if (typeof mpegts === 'undefined') { st.textContent = '播放库缺失（assets/mpegts.js）'; return; }
+        try {
+          rp.player = mpegts.createPlayer({
+            type: 'flv', isLive: false,
+            url: '/api/recorder/media?file=' + encodeURIComponent(name)
+          }, {enableWorker: false});
+          rp.player.attachMediaElement(v);
+          rp.player.load();
+          rp.player.play().catch(function () {});
+        } catch (e) { st.textContent = '播放失败：' + e.message; return; }
+        if (rp.timer) clearInterval(rp.timer);
+        rp.timer = setInterval(rpTick, 200);
+      }).catch(function (e) { st.textContent = '读取失败：' + e.message; });
+  }
+  function rpTick() {
+    var v = document.getElementById('rp-video');
+    var box = document.getElementById('rp-danmu');
+    if (!v || !box || !rp.list.length) return;
+    var t = v.currentTime || 0;
+    if (t + 0.5 < (rp.lastT || 0)) { rp.cursor = 0; box.innerHTML = ''; rp.active = []; }
+    rp.lastT = t;
+    while (rp.cursor < rp.list.length && rp.list[rp.cursor].t <= t) {
+      var d = rp.list[rp.cursor++];
+      if (d.t < t - 5) continue;           // seek 跳过的旧弹幕不补放
+      var node = document.createElement('span');
+      node.className = 'rp-dm';
+      node.textContent = d.text;
+      node.style.color = '#' + ('000000' + (d.color >>> 0).toString(16)).slice(-6);
+      /* 字号按画面宽度缩放：弹幕文件里的 size 是 1920 宽下的像素值，
+         直接照搬会在一块 700px 的浮层里糊住整张脸。 */
+      var sc = Math.max(0.55, Math.min(1, (box.clientWidth || 960) / 1280));
+      node.style.fontSize = Math.max(11, Math.min(26, Math.round((d.size || 25) * sc))) + 'px';
+      // 分轨道：不分配 top 的话所有弹幕都从左上角同一点飞出来，叠成一坨
+      node.style.top = (4 + (rp.lane++ % 9) * 10) + '%';
+      box.appendChild(node);
+      rp.active.push({node: node, until: Date.now() + 6000});
+      if (box.children.length > 80) box.removeChild(box.firstChild);
+    }
+    var now = Date.now();
+    rp.active = rp.active.filter(function (a) {
+      if (a.until > now) return true;
+      if (a.node.parentNode) a.node.parentNode.removeChild(a.node);
+      return false;
+    });
+  }
+
+  /* ---------------------------------------------------------- 目录选择器（v1.9.45）
+     为什么不用系统原生对话框：SHBrowseForFolder 只能在**进程主线程**弹窗，
+     而所有请求都跑在 ThreadingHTTPServer 的工作线程里 —— 实测工作线程 + OleInitialize
+     也永远弹不出来（还卡住请求），所以「选择」按钮一直是死的。
+     这里改成网页内浏览目录：/api/fs/list 只返回子目录名，点进目录、再点「用这个目录」。 */
+  var fsState = {cb: null, path: '', parent: ''};
+
+  function fsClose() {
+    var m = document.getElementById('fs-mask');
+    if (m) m.hidden = true;
+    fsState.cb = null;
+  }
+
+  function fsRender(d) {
+    var body = document.getElementById('fs-body');
+    var note = document.getElementById('fs-note');
+    var pathEl = document.getElementById('fs-path');
+    var up = document.getElementById('fs-up');
+    if (!body) return;
+    if (d.error) {
+      if (note) note.textContent = d.error;
+      return;
+    }
+    fsState.path = d.path || '';
+    fsState.parent = d.parent || '';
+    if (pathEl) pathEl.textContent = d.path || '我的电脑';
+    if (up) up.disabled = !d.path;
+    if (note) note.textContent = '';
+    var rows = [];
+    (d.drives || []).forEach(function (x) {
+      rows.push('<button class="fs-row" type="button" data-fs-go="' + esc(x.path) + '">💽 '
+        + esc(x.name) + '</button>');
+    });
+    (d.dirs || []).forEach(function (x) {
+      rows.push('<button class="fs-row" type="button" data-fs-go="' + esc(x.path) + '">📁 '
+        + esc(x.name) + '</button>');
+    });
+    body.innerHTML = rows.length ? rows.join('')
+      : '<p class="fs-empty">这个目录下没有子目录，可以直接点「用这个目录」</p>';
+    body.scrollTop = 0;
+  }
+
+  function fsLoad(path) {
+    return fetch('/api/fs/list?path=' + encodeURIComponent(path || ''))
+      .then(function (r) { return r.json(); })
+      .then(fsRender)
+      .catch(function (e) {
+        var note = document.getElementById('fs-note');
+        if (note) note.textContent = '读取目录失败：' + e;
+      });
+  }
+
+  function fsOpen(startPath, cb) {
+    var m = document.getElementById('fs-mask');
+    if (!m) return;
+    fsState.cb = cb;
+    m.hidden = false;
+    fsLoad(startPath || '');
+  }
+
+  function bindFsPicker() {
+    var mask = document.getElementById('fs-mask');
+    if (!mask || mask.getAttribute('data-bound') === '1') return;
+    mask.setAttribute('data-bound', '1');
+    document.getElementById('fs-close').addEventListener('click', fsClose);
+    document.getElementById('fs-cancel').addEventListener('click', fsClose);
+    mask.addEventListener('click', function (e) { if (e.target === mask) fsClose(); });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && !mask.hidden) fsClose();
+    });
+    document.getElementById('fs-up').addEventListener('click', function () {
+      var up = document.getElementById('fs-up');
+      if (up.disabled) return;
+      fsLoad(fsState.parent || '');
+    });
+    document.getElementById('fs-body').addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('[data-fs-go]') : null;
+      if (b) fsLoad(b.getAttribute('data-fs-go'));
+    });
+    document.getElementById('fs-ok').addEventListener('click', function () {
+      var p = fsState.path;
+      var cb = fsState.cb;
+      fsClose();
+      if (p && cb) cb(p);
+    });
+  }
+
   function bootAux() {
     mountStationPicker();
+    bindFsPicker();
+    /* 录制回放浮层：关闭方式三种（按钮 / 点遮罩 / Esc）。
+       不这么做的话，浮层一旦打开就只能刷新页面 —— 它盖在全部界面之上。 */
+    var rpMask = document.getElementById('rp-mask');
+    var rpCloseBtn = document.getElementById('rp-close');
+    if (rpCloseBtn) rpCloseBtn.addEventListener('click', rpClose);
+    if (rpMask) rpMask.addEventListener('click', function (e) { if (e.target === rpMask) rpClose(); });
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && rpMask && !rpMask.hidden) rpClose();
+    });
     // 窗口/顶栏折行后标签位置会变，胶囊要跟着重算；拖动时不必实时跟，
     // 停一下再就位（用 instant，免得胶囊在拖动过程中乱滑）。
     window.addEventListener('resize', function () {
