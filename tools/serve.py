@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.54"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.61"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -2845,6 +2845,161 @@ SONG_JOB = {"running": False, "cid": "", "bvid": "", "station": "", "phase": "",
 SONG_STEP_DEFAULT = 5.0
 SONG_MAX_SEC = 4 * 3600          # 单场超过 4 小时不跑（一跑就是半小时，且多为多人联动）
 
+# 歌名识别来源（用户可选，只有两档）：ocr = 默认内置画面 OCR；
+# plugin = 全交给外部插件（音频定位 + 插件自己的识别链）。
+# v1.9.59 的第三档 audio 已并入 plugin（songcut.run 仍接受它，仅供库层调试）。
+SONG_ENGINE_FILE = os.path.join(APPDIR, "songcut_engine.json")
+SONG_ENGINES = ("ocr", "plugin")
+PLUGIN_FILE = "songcut_fix.py"
+
+
+def song_engine_get():
+    d = {"engine": "ocr", "plugin": "", "python": ""}
+    try:
+        with open(SONG_ENGINE_FILE, encoding="utf-8") as f:
+            got = json.load(f) or {}
+        if isinstance(got, dict):
+            d.update({k: got.get(k, d[k]) for k in d})
+    except (OSError, ValueError):
+        pass
+    # v1.9.59 的第三档「插件定位 + 画面 OCR 命名」（audio）已并入「插件」：
+    # 界面上只留两档，旧配置读出来必须归一，否则下拉没有这个 option 会静默停在第一项，
+    # 而状态行仍按 audio 渲染 —— 就是「显示内置 OCR、却写着外部插件」的那种错位。
+    if d.get("engine") == "audio":
+        d["engine"] = "plugin"
+    if d.get("engine") not in SONG_ENGINES:
+        d["engine"] = "ocr"
+    d["plugin"] = str(d.get("plugin") or "")
+    d["python"] = str(d.get("python") or "")
+    return d
+
+
+def song_plugin_scan():
+    """在常见位置找 songcut_fix.py，给前端当「模型选项」用。
+
+    扫 EXE 同目录、工程根、用户目录，最多下探两层（插件包通常解在
+    `发布/songcut_fix_v4_full/songcut_fix.py` 这种位置）。
+    ⚠️ 必须挡住 `build*/`、`.git` 之类的目录：工程根下光 PyInstaller 的
+    `build_2026xxxx_xxxxxx/` 就有几十个，按字典序排前面会把真正的 `发布/`
+    挤出扫描窗口（实测 `[:60]` 截断后一个都找不到）。
+    """
+    SKIP = {"build", "build2", ".git", ".tmp", "android", "node_modules",
+            "__pycache__", "data", "assets", "tools", "ocr", "dist"}
+    found = []
+    bases = []
+    try:
+        bases.append(os.path.dirname(os.path.abspath(sys.executable)))
+    except Exception:
+        pass
+    bases.append(ROOT)          # 源码运行时 EXE 目录是解释器目录，这里才是工程根
+    bases.append(APPDIR)
+    visited = 0
+    for base in bases:
+        if not base or not os.path.isdir(base):
+            continue
+        pending = [(base, 0)]
+        while pending and visited < 160 and len(found) < 8:
+            cur, depth = pending.pop(0)
+            visited += 1
+            p = os.path.join(cur, PLUGIN_FILE)
+            if os.path.isfile(p) and p not in found:
+                found.append(p)
+            if depth >= 2:
+                continue
+            try:
+                for name in sorted(os.listdir(cur)):
+                    if name.startswith(".") or name in SKIP or name.startswith("build"):
+                        continue
+                    sub = os.path.join(cur, name)
+                    if os.path.isdir(sub):
+                        pending.append((sub, depth + 1))
+            except OSError:
+                pass
+    return found[:8]
+
+
+def song_plugin_in_dir(folder):
+    """用户选文件夹时，在里面找 songcut_fix.py：本层优先，再下探一层子目录。"""
+    base = os.path.abspath(str(folder or "").strip())
+    if not base or not os.path.isdir(base):
+        return ""
+    direct = os.path.join(base, PLUGIN_FILE)
+    if os.path.isfile(direct):
+        return direct
+    try:
+        for name in sorted(os.listdir(base)):
+            sub = os.path.join(base, name)
+            if os.path.isdir(sub) and os.path.isfile(os.path.join(sub, PLUGIN_FILE)):
+                return os.path.join(sub, PLUGIN_FILE)
+    except OSError:
+        pass
+    return ""
+
+
+def api_songcut_engines(query):
+    """GET /api/songcut/engines —— 当前选择 + 可选项（扫描到的插件路径）。"""
+    d = song_engine_get()
+    found = song_plugin_scan()
+    if not d.get("plugin") and found:
+        d["plugin"] = found[0]          # 只是建议值，不落盘
+    try:
+        from songcut import plugin_ok, find_plugin_python
+        py = find_plugin_python(d.get("python") or "")
+    except Exception:
+        plugin_ok = lambda p: False     # noqa: E731
+        py = []
+    return 200, {"engine": d["engine"], "plugin": d["plugin"], "python": d["python"],
+                 "options": found, "pluginOk": bool(plugin_ok(d["plugin"])),
+                 "pythonOk": bool(py), "pythonCmd": " ".join(py) if py else "",
+                 "engines": [
+                     {"id": "ocr", "name": "默认内置 OCR",
+                      "note": "读画面上的歌名条；不联网、不装额外依赖"},
+                     {"id": "plugin", "name": "插件",
+                      "note": "定位与歌名都交给 songcut_fix.py（Shazam/腾讯哼唱/ACRCloud）"},
+                 ]}
+
+
+def api_songcut_engine_set(obj):
+    """POST /api/songcut/engine {engine, plugin?, python?} —— 保存选择。
+
+    两档：ocr / plugin。切到 ocr 时**不校验也不清空**已存的插件路径：
+    插件目录被移走后仍然要能切回内置 OCR（以前会拿失效路径去校验，直接把切换卡死），
+    而下次切回插件也不用重新选路径。
+    """
+    d = song_engine_get()
+    eng = str(obj.get("engine") or d["engine"])
+    if eng not in SONG_ENGINES:
+        return 400, {"error": "engine 只能是 %s" % " / ".join(SONG_ENGINES)}
+
+    raw = obj.get("plugin", d.get("plugin"))
+    if raw is not None and not isinstance(raw, str):
+        # 前端曾经把 DOM 事件当路径发上来（{'isTrusted': True}），这里给出明确判据
+        return 400, {"error": "plugin 必须是路径字符串"}
+    plugin = (raw or "").strip().strip('"')
+    python = str(obj.get("python", d.get("python")) or "").strip().strip('"')
+
+    if eng == "plugin":
+        if not plugin:
+            return 400, {"error": "选了插件，但没指定 %s 的路径" % PLUGIN_FILE}
+        # 选文件夹也能存：当场解析出里面的 songcut_fix.py，落盘仍是文件路径
+        if os.path.isdir(plugin):
+            plugin = song_plugin_in_dir(plugin)
+            if not plugin:
+                return 400, {"error": "这个文件夹里没找到 %s（只看本层和一层子目录）" % PLUGIN_FILE}
+        if not os.path.isfile(plugin):
+            return 400, {"error": "插件路径不存在：%s" % plugin}
+        if os.path.basename(plugin) != PLUGIN_FILE:
+            return 400, {"error": "插件文件名必须是 %s" % PLUGIN_FILE}
+    else:
+        plugin = d.get("plugin") or ""
+    d.update(engine=eng, plugin=plugin, python=python)
+    try:
+        with open(SONG_ENGINE_FILE, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+    except OSError as e:
+        return 500, {"error": "保存失败：%s" % e}
+    return 200, {"ok": True, **d}
+
 
 def _song_js_path(sid):
     st = find_station(str(sid or ""))
@@ -2871,7 +3026,28 @@ def _song_write(sid, cid, songs):
     return os.path.basename(p), len(songs)
 
 
-def _songcut_worker(bvid, cid, step, region, dur):
+def _song_hints(sid, cid=""):
+    """已知歌名，供 OCR 结果纠错：同一主播**其它场次**里已经确认过的名字。
+
+    通用版不内置曲库，但同一主播会反复唱同一批歌 —— 历史结果就是最可靠的候选。
+    别把本场的旧结果算进来：那正是要重新识别的对象。
+    """
+    out = []
+    try:
+        m = _read_js_map(_song_js_path(sid), "SONGS")
+    except Exception:
+        return out
+    for c, arr in (m or {}).items():
+        if str(c) == str(cid):
+            continue
+        for it in (arr or []):
+            n = str((it or {}).get("name") or "").strip()
+            if n and n not in out:
+                out.append(n)
+    return out[:400]
+
+
+def _songcut_worker(bvid, cid, step, region, dur, deep=False):
     global SONG_JOB
     try:
         from songcut import run as songcut_run
@@ -2880,13 +3056,33 @@ def _songcut_worker(bvid, cid, step, region, dur):
                 SONG_JOB["phase"] = phase
                 SONG_JOB["progress"] = round(float(ratio), 3)
                 SONG_JOB["elapsed"] = round(time.time() - SONG_JOB["started"], 1)
-        r = songcut_run(bvid, cid, step, region, dur, progress)
+        hints = _song_hints(SONG_JOB.get("station") or "", cid)
+        # 登录态 + 持久缓存目录：
+        #   · 有 sessdata 才能拿 720P（360P 的歌名行只有 8~12px，OCR 读不准）
+        #   · 帧缓存必须放 APPDIR：打包版 __file__ 在 %TEMP%\_MEI 里，放那儿每次启动都丢，
+        #     等于每次重跑都白抽一遍帧（2 小时的场次要多花好几分钟）
+        cfg = song_engine_get()
+        r = songcut_run(bvid, cid, step, region, dur, progress, deep=deep, hints=hints,
+                        cache_dir=os.path.join(APPDIR, "tools", ".songcut"),
+                        cookie=sessdata(), engine=cfg.get("engine") or "ocr",
+                        plugin=cfg.get("plugin") or "",
+                        plugin_py=cfg.get("python") or "")
         with SONG_LOCK:
             SONG_JOB.update(running=False, phase="完成", progress=1.0,
                             songs=r.get("songs") or [], frames=r.get("frames") or 0,
                             peaks=r.get("peaks") or 0,
                             hasSongline=bool(r.get("hasSongline")),
+                            named=r.get("named") or 0,
+                            voiced=r.get("voiced") or 0,
+                            ocr=bool(r.get("ocr")),
+                            box=r.get("box") or {},
+                            pluginMeta=r.get("plugin") or {},
+                            qn=r.get("qn") or 0,
                             elapsed=r.get("elapsed") or 0)
+    except Exception as e:
+        with SONG_LOCK:
+            SONG_JOB.update(running=False, phase="失败", error=str(e),
+                            elapsed=round(time.time() - SONG_JOB["started"], 1))
     except Exception as e:
         with SONG_LOCK:
             SONG_JOB.update(running=False, phase="失败", error=str(e),
@@ -2910,9 +3106,12 @@ def api_songcut_start(obj):
     except (TypeError, ValueError):
         step = 2.5 if deep else SONG_STEP_DEFAULT
     step = max(2.0 if deep else 3.0, min(15.0, step))
-    region = str(obj.get("region") or "songline")
-    if region not in ("songline", "center", "right-top"):
-        region = "songline"
+    # region 默认留空 = 让 songcut 先探针定位歌名条（v1.9.57 起）。
+    # 只有调试才显式传老区域，不再把「songline」当默认 —— 那个默认正是
+    # 羽咲这场裁到滚动弹幕、切出 120 首假歌的原因。
+    region = str(obj.get("region") or "")
+    if region and region not in ("songline", "center", "right-top"):
+        region = ""
     try:
         dur = float(obj.get("dur") or 0)
     except (TypeError, ValueError):
@@ -2925,11 +3124,12 @@ def api_songcut_start(obj):
             return 409, {"error": "上一场还在识别（%s），请等它结束" % (SONG_JOB.get("phase") or "")}
         SONG_JOB = {"running": True, "cid": cid, "bvid": bvid, "station": sid,
                     "phase": "排队", "progress": 0.0, "songs": [], "frames": 0,
-                    "peaks": 0, "hasSongline": False, "error": "",
-                    "started": time.time(), "elapsed": 0.0}
-    threading.Thread(target=_songcut_worker, args=(bvid, cid, step, region, dur),
+                    "peaks": 0, "hasSongline": False, "named": 0, "error": "",
+                    "box": {}, "qn": 0, "started": time.time(), "elapsed": 0.0,
+                    "engine": song_engine_get().get("engine") or "ocr"}
+    threading.Thread(target=_songcut_worker, args=(bvid, cid, step, region, dur, deep),
                      daemon=True).start()
-    return 200, {"ok": True, "cid": cid, "step": step}
+    return 200, {"ok": True, "cid": cid, "step": step, "deep": deep}
 
 
 def api_songcut_status(query):
@@ -2940,6 +3140,14 @@ def api_songcut_status(query):
         d = dict(SONG_JOB)
         d["songs"] = list(SONG_JOB.get("songs") or [])
     d["ffmpeg"] = seg_ffmpeg() != ""
+    # OCR 增强包在不在（只查目录，不加载模型）——前端据此决定要不要开跑。
+    # 没有包时探针无法定位歌名条，只能退回固定区域：切出来的分段和歌名基本不可用，
+    # 与其白跑十几分钟，不如先把「装包」这件事说清楚。
+    try:
+        from songcut import pack_found
+        d["ocrPack"] = pack_found()
+    except Exception:
+        d["ocrPack"] = False
     d["saved"] = []
     if not d["running"] and cid.isdigit():
         try:
@@ -2978,7 +3186,35 @@ def api_songcut_apply(obj):
         name, n = _song_write(sid, cid, clean)
     except Exception as e:
         return 400, {"error": str(e)}
-    return 200, {"ok": True, "count": n, "file": name}
+    # 同时写成**分段**（segments.js）：歌切结果就是「这一场的分段」，
+    # 只写 songs.js 的话左侧「本场分段」永远是空的 —— 用户点了「应用到本场」
+    # 却看不到任何分段，就是这个缺口（v1.9.57 修）。
+    nseg = 0
+    try:
+        # ⚠️ 不能过 _clean_segments：它会把「上一首的结尾 == 下一首的开头」并成一段
+        #    （`s.start <= out[-1].end` 就合并），而歌切出来的段落**本来就是首尾相接**的，
+        #    过一遍就只剩一整段，面板上看着像没切。这里只做排序 + 防重叠。
+        segs, prev_end = [], 0.0
+        for it in clean:
+            a = max(prev_end, float(it["t0"]))
+            b = float(it["t1"])
+            if b - a < 5:
+                continue
+            segs.append({"start": int(round(a)), "end": int(round(b)),
+                         "label": (it.get("name") or "")[:40]})
+            prev_end = b
+        if segs:
+            st = find_station(str(sid))
+            # 必须按**请求里的**主播定位目录：station_dir() 默认取「当前主播」，
+            # 而识别可以在非当前主播的场次上跑（左栏多选「在看谁」时就是这样）。
+            path = os.path.join(station_dir(st), "segments.js") if st else segments_file()
+            data = _read_segments_file(path)
+            data[cid] = segs
+            _write_segments_file(path, data)
+            nseg = len(segs)
+    except Exception as e:
+        print("[songcut] 写分段失败：%s" % e)
+    return 200, {"ok": True, "count": n, "file": name, "segments": nseg}
 
 
 # ---------------------------------------------------------------- 录播姬（v1.9.15）
@@ -11941,6 +12177,8 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if parsed.path == "/api/songcut/engines":
+            return self._json(*api_songcut_engines(q))
         if parsed.path == "/api/songcut/status":
             return self._json(*api_songcut_status(q))
         if parsed.path == "/api/recorder/state":
@@ -12185,6 +12423,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(*api_clip_start(obj))
         if parsed.path == "/api/songcut/start":
             return self._json(*api_songcut_start(obj))
+        if parsed.path == "/api/songcut/engine":
+            return self._json(*api_songcut_engine_set(obj))
         if parsed.path == "/api/songcut/apply":
             return self._json(*api_songcut_apply(obj))
         if parsed.path == "/api/recorder/add":

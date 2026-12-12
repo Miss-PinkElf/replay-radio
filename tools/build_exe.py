@@ -36,7 +36,7 @@ OUT = os.path.join(ROOT, "发布")
 # 这些 build_* 目录纯属缓存（不进包、不进版本库），可以随时手动删除。
 BUILD = os.path.join(ROOT, "build_%s" % time.strftime("%Y%m%d_%H%M%S"))
 
-APP_VERSION = "1.9.54"                     # 程序版本号，每版递增（平行版本从 1.0.0 起步）
+APP_VERSION = "1.9.61"                     # 程序版本号，每版递增（平行版本从 1.0.0 起步）
 PYI_NAME = "ReplayRadio"                  # PyInstaller 内部用名（ASCII）
 # 给用户的文件名带版本号 —— 发布目录里会同时存在多个版本，一眼能看出哪个是新的。
 # 内部标识（APP_TAG、释放目录、实例探测）都走 HTTP 或固定字符串，**不依赖这个文件名**，
@@ -298,12 +298,37 @@ def build_exe():
         # 自动歌切：serve.py 的 /api/songcut/* 在后台线程里 import 它（同一套抽帧+差分）。
         # 与 auto_segments/seg_refine 一样是运行时才 import，静态分析看不到，必须显式带上。
         "--add-data", os.path.join(ROOT, "tools", "songcut.py") + os.pathsep + "tools",
+        # 歌名 OCR：songcut.py 用 subprocess 调这个脚本（Windows 自带 Windows.Media.Ocr）。
+        # 它不是 Python 模块，PyInstaller 不会自动收集，必须显式带上。
+        "--add-data", os.path.join(ROOT, "tools", "ocr_songname.ps1") + os.pathsep + "tools",
         "--hidden-import", "songcut",
         # 它们只被动态加载的 seg_refine 用到，静态分析看不到，得显式声明
         # （numpy 34MB + pillow 7MB，EXE 会从 9.6MB 涨到 40MB 上下）。
         "--hidden-import", "numpy",
+        # 外部 OCR 包里的 cv2.pyd 会 C 级 import `numpy.core.multiarray`：
+        # 打包版只有 numpy 主模块时它会报 “No module named 'numpy.core.multiarray'”，
+        # 于是整个 RapidOCR 退回系统 OCR。numpy 2.x 的真身在 `_core`，两条都带上。
+        "--hidden-import", "numpy.core.multiarray",
+        "--hidden-import", "numpy._core.multiarray",
+        "--hidden-import", "numpy.core._multiarray_umath",
+        "--hidden-import", "numpy._core._multiarray_umath",
         "--hidden-import", "PIL",
         "--hidden-import", "PIL.Image",
+        # RapidOCR 内部 `from PIL import ImageDraw, ImageFont`；只打 PIL.Image 时会
+        # 报 “cannot import name 'ImageDraw' from 'PIL'”，整条高精度链路起不来。
+        "--hidden-import", "PIL.ImageDraw",
+        "--hidden-import", "PIL.ImageFont",
+        "--hidden-import", "PIL.ImageOps",
+        # ⚠️ 不把 RapidOCR / onnxruntime / cv2 打进包：实测 EXE 从 54MB 涨到 308MB，
+        #    而 onefile 每次启动都要把这 308MB 解到 %TEMP%\_MEI（本机删除被劫持到回收站，
+        #    目录会一直堆着）。songcut.py 里仍保留「有就用、没有就退回系统 OCR」的逻辑，
+        #    源码运行时 `pip install rapidocr_onnxruntime` 即可启用高精度识别。
+        #    若将来要做成内置，必须走「首次解压一次到 %LOCALAPPDATA%」而不是塞进 onefile。
+        #    ⚠️ 必须显式 exclude：songcut.py 里有函数内的 `from rapidocr_onnxruntime import ...`，
+        #       PyInstaller 静态分析照样会把它们全收进来（实测只删 hidden-import 后仍是 294MB）。
+        "--exclude-module", "rapidocr_onnxruntime",
+        "--exclude-module", "onnxruntime",
+        "--exclude-module", "cv2",
     ]
 
     # FFmpeg：自动分段要把音频解码成 PCM，没有它这个功能在别人机器上直接不可用

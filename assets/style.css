@@ -1980,6 +1980,29 @@ body.view-multi .pv-ratewrap { display: none; }
 body.theater .strip-fold { display: flex; }
 .strip-fold:hover { background: rgba(var(--ink), .16); color: var(--text); }
 .strip-fold svg { width: 11px; height: 11px; display: block; }
+/* 首页「自动歌切」入口：单独一行，不挤在标题行里。
+   ⚠️ 只写一个类，不要在别的规则里用 `.btn small` 那种组合去覆盖它 ——
+      类选择器特异性会把 padding/字号顶掉，文字溢出胶囊（v1.9.34 的教训）。 */
+.strip-tools {
+  display: flex;
+  margin: -4px 0 8px;
+  padding-left: 2px;
+}
+.strip-act {
+  padding: 3px 10px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(var(--ink), .08);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-fine);
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background .15s, color .15s;
+}
+.strip-act:hover { background: rgba(var(--red), .18); color: var(--text); }
+.strip-act:disabled { opacity: .5; cursor: default; }
 /* 分段标签的来源说明：截图里的「第16首」其实是第 16 次登记，不写清楚就会被
    当成全场第 16 首（用户 2026-11-10 反馈的误标）。 */
 .strip-note {
@@ -7315,3 +7338,24 @@ body.view-board .views { max-width: none; }
 }
 .sc-opt input { accent-color: var(--red); }
 .sc-opt em { font-style: normal; font-size: var(--fs-fine); color: var(--muted); }
+
+/* 歌名识别来源（设置 → 分段与标注）：下拉 + 路径输入。
+   两处都必须显式定宽高 —— `.seg-auto` 是 flex 行，`.live-card input{flex:1}` 会给
+   文本框撑满，而 select 没写 flex 时会被压成内容宽度、文字被裁。 */
+.seg-auto .sc-sel,
+.seg-auto .sc-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: var(--fs-sub);
+  font-family: inherit;
+}
+.seg-auto .sc-sel { cursor: pointer; }
+.seg-auto .sc-path { cursor: text; }
+.seg-auto .sc-sel:focus,
+.seg-auto .sc-path:focus { border-color: color-mix(in srgb, var(--red) 55%, transparent); }

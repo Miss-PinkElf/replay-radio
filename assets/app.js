@@ -1889,6 +1889,9 @@
     view: 'live',
     horizon: 86400,        // 排片视界（秒）；0 = 整个循环
     skip: store.get('xl_skip', false),      // 跳过空白片段
+    /* 自动歌切：开 = 只按 songs.js 的歌段铺排（聊天/空白跳过）；关 = 按分段规则。
+       只影响「排期取哪几秒」，不影响播放/暂停/拖动与播放顺序。 */
+    songcut: store.get('xl_songcut', false),
     marking: false,
     chapKey: '',                            // 当前片段标识，用于避免每秒重渲染
     clipMode: false,                        // 分段列表进入「多选保存」模式
@@ -2164,7 +2167,17 @@
     });
     arr.forEach(function (p) {
       p.parts.forEach(function (part) {
-        ((state.playOrder === 'sing' && !singEmpty) ? singUnits(part) : effectiveUnits(part)).forEach(function (u) {
+        /* 自动歌切（v1.9.55）：只对**真的有 songs.js 的那一场**生效 ——
+           没有识别结果的场次仍走原规则，否则整条时间轴会凭空少掉这些场。
+           「仅播放唱歌」是播放顺序层面的开关（只留唱歌场、按正序），与它各管一段。 */
+        var hasSongs = ((window.SONGS || {})[String(part.cid)] || []).length > 0;
+        /* 正在播的那一支必须豁免（与「跳过空白」同一套约束）：
+           否则一点开关，它就从「整段」被切成「只留歌」，画面当场被扯走。 */
+        var exempt = state.songcut && state.exemptCid
+          && String(part.cid) === String(state.exemptCid);
+        var useSongs = ((state.playOrder === 'sing' && !singEmpty)
+          || (state.songcut && hasSongs)) && !exempt;
+        (useSongs ? singUnits(part) : effectiveUnits(part)).forEach(function (u) {
           segments.push({
             bvid: p.bvid,
             page: part.page,
@@ -5072,6 +5085,10 @@
         pvToast('因不可抗力，DD板块可能暂时（永久）离开了我们');
       }, 260);
     }
+    if (name === 'settings' && !engineLoaded) {
+      engineLoaded = true;
+      loadEngines();
+    }
     closeLampPanel();          // 切页时浮层不要悬在半空（它挂在 header 外，不会随内容消失）
     if (typeof emojiClose === 'function') emojiClose();
     var prev = state.view;
@@ -5347,10 +5364,17 @@
   }
 
   function syncSetRows() {
+    // 识别来源要在这里兜一次：syncSetRows 是「el 填充完之后」最早被调用的一批，
+    // 而 bind 阶段调 loadEngines() 时 el.scEngine 还不存在（实测下拉停在默认值）。
+    if (!engineLoaded && el.scEngine) {
+      engineLoaded = true;
+      loadEngines();
+    }
     if (!el.setPanel) return;
     setRowState('mirror', !!state.mirror);
     setRowState('loop', state.loop === 'one');
     setRowState('autonext', !!state.autoNext);
+    setRowState('songcut', !!state.songcut);
     if (el.setRateVal && el.player) {
       el.setRateVal.textContent = rateText(el.player.playbackRate || 1);
     }
@@ -5454,6 +5478,21 @@
     el.btnSkip.textContent = '跳过空白：' + (state.skip ? '开' : '关');
     var n = Object.keys(window.SEGMENTS || {}).length;
     el.btnSkip.title = n ? ('已标注 ' + n + ' 个分P') : '还没有任何标注，先在「标注」里标出片段';
+  }
+
+  /* 自动歌切开关（v1.9.56 起在「播放器 → 设置」里）。
+     只改排期取哪几秒，正在播的这一支与它的进度原样保留 —— 与「跳过空白」同一套做法。 */
+  function toggleSongcut() {
+    var cur = state.cycle.segments ? state.cycle.segments[state.segIndex] : null;
+    var keepCid = cur ? cur.cid : null;
+    var keepAt = cur ? cur.t0 + (cyclePos() - cur.start) : null;
+    state.songcut = !state.songcut;
+    store.set('xl_songcut', state.songcut);
+    state.exemptCid = keepCid;
+    rebuildCycle(true);
+    if (cur) aimCycleAt(keepCid, keepAt);
+    syncSetRows();
+    if (state.view === 'schedule') renderSchedule();
   }
 
   /* ---------------------------------------------------------- 片段标注 */
@@ -5771,7 +5810,7 @@
         + '<code>tools/auto_segments.py</code> 自动标注，或在「标注」里手工标。</div>';
     } else {
       var curIdx = chapterIndexNow();
-      var n = 0, estN = 0;
+      var n = 0, estN = 0, songN = 0;
       groups.forEach(function (g) {
         if (!g.segs.length) return;
         if (groups.length > 1) segHtml += '<div class="chap-part">分P ' + g.page + '</div>';
@@ -5798,6 +5837,11 @@
           var text = null, src = '', kind = '';
           if (L && L.label) {
             text = L.label; src = '内容来自人工读帧'; kind = 'manual';
+          } else if (s.label) {
+            /* 自动歌切写进 segments.js 的分段自带 label（歌名）。
+               不认这一个字段的话，「应用歌切」之后这一栏只剩时间，看起来像没生效。 */
+            text = s.label; src = '自动歌切识别出的歌名'; kind = 'named';
+            songN++;
           } else if (S) {
             // 歌单与登记次数对得上才敢按序号取歌名 —— 对不上说明有漏读/多读，
             // 错位标歌名比不标更糟
@@ -5858,9 +5902,12 @@
     }
     var note2 = document.getElementById('strip-left-note');
     if (note2) {
-      note2.textContent = estN
-        ? '第 N 次 = 已唱第 N 次登记 · 其中 ' + estN + ' 段为估算'
-        : '第 N 次 = 已唱第 N 次登记';
+      /* ⚠️ 这一行原来是「第 N 次 = 已唱 N 次登记」——只对「按画面已唱浮层切的段」成立。
+         自动歌切生成的段没有「登记」这回事，继续这么写会让人以为歌名是自动登记的。 */
+      note2.textContent = songN
+        ? '共 ' + songN + ' 段带歌名 · 由「自动歌切」识别，可重跑或直接改'
+        : (estN ? '第 N 次 = 已唱第 N 次登记 · 其中 ' + estN + ' 段为估算'
+                : '第 N 次 = 已唱第 N 次登记');
     }
     var html = songHtml + segHtml;
     el.stripLeftBody.innerHTML = html;
@@ -6490,8 +6537,19 @@
         if (got.length) {
           scRender(got);
           if (el.scNote) {
-            el.scNote.textContent = '识别完成：' + got.length + ' 首（' + Math.round(d.elapsed || 0)
-              + ' 秒）。可改起止时间与歌名，再点「应用到本场」。';
+            var named = Math.round(d.named || 0);
+            var voiced = Math.round(d.voiced || 0);
+            /* 没装上 OCR 增强包时探针跑不起来，只能退回左上角那条老区域 ——
+               这时分段和歌名都可能偏，必须说清楚，否则用户只会觉得「又不准了」。 */
+            var weak = d.box && d.box.src === 'fallback';
+            el.scNote.textContent = '识别完成：' + got.length + ' 首'
+              + (named ? '（' + named + ' 首读到歌名）' : '（画面里没读到歌名，可手填）')
+              + (voiced ? '，另有 ' + voiced + ' 首音频偏静、可能不是歌' : '')
+              + '，用时 ' + Math.round(d.elapsed || 0) + ' 秒。'
+              + (d.engine === 'plugin' ? '来源：插件。' : '')
+              + (weak ? '⚠️ 没定位到「歌名条」：没装 OCR 增强包时只能退回固定区域，'
+                      + '分段会偏多、歌名基本读不出来。装好包再跑一次。' : '')
+              + '可改起止时间与歌名，再点「应用到本场」。';
           }
         } else {
           scRender([]);
@@ -6558,12 +6616,123 @@
     }).then(function (x) {
       if (!x.ok) { pvToast('写入失败：' + ((x.d && x.d.error) || '未知')); return; }
       pvToast('已写入本场 ' + x.d.count + ' 首（stations/<主播>/songs.js）');
-      if (el.scNote) el.scNote.textContent = '已写入。播放器的「仅播放唱歌」下次加载会按这份歌单走。';
+      /* 页面里这份同步更新：这样「自动歌切」开关不用刷新就能对**下一支**生效；
+         当前这一支不动（正在听的位置不能被重排扯走）。 */
+      window.SONGS = window.SONGS || {};
+      window.SONGS[String(scState.cid)] = scState.songs.slice();
+      /* 歌切结果同时就是这一场的分段（后端已写进 segments.js）：
+         内存这份也要跟着更新，否则左侧「本场分段」永远显示「本场暂无分段」——
+         用户点了「应用到本场」却什么都看不到，就是这个缺口。 */
+      window.SEGMENTS = window.SEGMENTS || {};
+      window.SEGMENTS[String(scState.cid)] = scState.songs.map(function (s) {
+        return { start: Math.round(+s.t0 || 0), end: Math.round(+s.t1 || 0),
+                 label: String(s.name || '') };
+      });
+      syncSetRows();
+      try { renderChapters(); } catch (e) { /* 面板没打开时渲染失败不影响写入结果 */ }
+      if (el.scNote) {
+        el.scNote.textContent = '已写入 ' + x.d.count + ' 首'
+          + (x.d.segments ? '，并生成了 ' + x.d.segments + ' 段「本场分段」' : '')
+          + (state.songcut ? '。自动歌切已开：切到下一支起按这份歌单走。'
+                           : '。可在播放器设置里打开「自动歌切」只播这些段落。');
+      }
       if (el.scApply) el.scApply.disabled = false;
     }).catch(function (e) { pvToast('写入失败：' + e); });
   }
 
-  function openSongcut() {
+  /* ---------------------------------------------------------- 歌名识别来源
+     两档：默认内置 OCR（读画面歌名条）/ 插件（songcut_fix.py 定边界并给歌名）。
+     选择存本机（%LOCALAPPDATA%\ReplayRadio\songcut_engine.json），由后端起任务时读取。
+     ⚠️ 监听器一律包一层 `function () { saveEngine(); }`：直接把 saveEngine 挂上去时，
+        第一个参数是 DOM Event，会被当成「用户选了文件夹」，于是切到「内置 OCR」
+        反而往后端提交 engine=plugin + 一个 Event 当路径（后端报 {'isTrusted': True}），
+        落库失败又不刷新界面 —— 下拉停在 OCR、状态行仍写着外部插件。 */
+  var scEngines = null;
+  var engineLoaded = false;
+
+  function scMode() {
+    return (el.scEngine && el.scEngine.value === 'plugin') ? 'plugin' : 'ocr';
+  }
+
+  /* 下拉决定「插件路径」整行的可见性与可用性。
+     内置模式下必须连行一起收起并禁用：路径留着也生效不了，能改只会造成状态错乱。 */
+  function applyEngineGate(mode) {
+    var off = mode !== 'plugin';
+    if (el.scPluginRow) el.scPluginRow.hidden = off;
+    if (el.scPlugin) el.scPlugin.disabled = off;
+    if (el.scPluginPick) el.scPluginPick.disabled = off;
+  }
+
+  function engineNoteText(mode) {
+    if (mode !== 'plugin') {
+      return '当前：默认内置 OCR —— 读画面上的歌名条切歌，不需要插件，也不联网。';
+    }
+    if (!scEngines || !scEngines.pluginOk) {
+      return '当前：插件 —— 路径无效，点「选择文件夹」指到 songcut_fix.py 所在目录。';
+    }
+    return '当前：插件 —— 定位与歌名都交给 songcut_fix.py'
+      + (scEngines.pythonOk ? '（已就绪）。' : '（但没找到能跑它的 Python，识别会失败）。');
+  }
+
+  function syncEngineUI(d) {
+    scEngines = d || scEngines;
+    if (!scEngines) return;
+    var mode = scEngines.engine === 'plugin' ? 'plugin' : 'ocr';
+    if (el.scEngine && el.scEngine.value !== mode) el.scEngine.value = mode;
+    if (el.scPlugin && document.activeElement !== el.scPlugin) {
+      el.scPlugin.value = scEngines.plugin || '';
+    }
+    if (el.scPluginList) {
+      el.scPluginList.innerHTML = (scEngines.options || []).map(function (p) {
+        return '<option value="' + esc(p) + '"></option>';
+      }).join('');
+    }
+    applyEngineGate(mode);
+    if (el.scEngineNote) el.scEngineNote.textContent = engineNoteText(mode);
+  }
+
+  function loadEngines() {
+    if (!el.scEngine) return;
+    fetch('/api/songcut/engines').then(function (r) { return r.json(); })
+      .then(syncEngineUI)
+      .catch(function () { /* 后端没起来时不打扰 */ });
+  }
+
+  /* mode/path 都由调用方显式给出（不再靠「第一个参数是不是真值」猜意图）。 */
+  function saveEngine(mode, path) {
+    if (!el.scEngine) return;
+    mode = mode || scMode();
+    var body = { engine: mode };
+    if (mode === 'plugin') {
+      var p = (path != null ? String(path) : (el.scPlugin && el.scPlugin.value || '')).trim();
+      // 路径空着就用扫描到的第一个，免得「选了插件但什么都没填」被后端拒绝
+      if (!p && scEngines && (scEngines.options || []).length) {
+        p = scEngines.options[0];
+        if (el.scPlugin) el.scPlugin.value = p;
+      }
+      body.plugin = p;
+    }
+    applyEngineGate(mode);          // 先让界面跟手，不等后端
+    fetch('/api/songcut/engine', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(function (r) {
+      return r.json().then(function (d) { return { ok: r.ok, d: d }; });
+    }).then(function (x) {
+      if (!x.ok) {
+        pvToast('保存失败：' + ((x.d && x.d.error) || '未知'));
+        loadEngines();              // 失败就把界面拉回后端真实状态，别让下拉说谎
+        return;
+      }
+      pvToast(mode === 'plugin' && path != null
+        ? '已启用插件：' + x.d.plugin
+        : '识别来源已保存：' + (mode === 'plugin' ? '插件' : '默认内置 OCR'));
+      loadEngines();
+    }).catch(function (e) { pvToast('保存失败：' + e); loadEngines(); });
+  }
+
+  function openSongcut(auto) {
     var seg = currentSeg();
     if (!seg) { pvToast('还没有正在播放的场次'); return; }
     setView('live');
@@ -6590,10 +6759,22 @@
           scRender(d.saved);
           if (el.scNote) el.scNote.textContent = '已载入上次保存的 ' + d.saved.length + ' 首，可以直接改。';
         } else if (el.scNote) {
-          el.scNote.textContent = '这一场还没识别过。点「开始识别」，后台大约需要 1~2 分钟。';
+          /* 没有 OCR 增强包时**不要自动开跑**：探针定位不了歌名条，会退回固定区域，
+             跑十几分钟得到一堆「1 分钟一首」的假分段（实测 114 段、歌名全是噪声）。
+             先让用户把包装上，比跑完再解释划算。 */
+          var noPack = d.ocrPack === false;
+          el.scNote.textContent = noPack
+            ? '⚠️ 没找到 OCR 增强包（EXE 同目录的 ocr 文件夹，或把「噼里啪啦-OCR增强包.zip」'
+              + '放在 EXE 旁边后重开）。现在跑只能退回固定区域，歌名基本读不出来。'
+            : '这一场还没识别过。点「开始识别」，后台跑（1 小时内的场次约 3~5 分钟，长场更久）。';
+          // 首页那个「自动歌切」入口是一键直达：没有旧结果就直接开始，少点一次
+          if (auto && !noPack) scStart();
         }
       })
-      .catch(function () { if (el.scNote) el.scNote.textContent = '读取失败，可以直接点「开始识别」。'; });
+      .catch(function () {
+        if (el.scNote) el.scNote.textContent = '读取失败，可以直接点「开始识别」。';
+        if (auto) scStart();
+      });
   }
 
   function closeSongcut() {
@@ -7957,6 +8138,8 @@
         } else if (act === 'autonext') {
           setAutoNext(!state.autoNext);
           syncSetRows();
+        } else if (act === 'songcut') {
+          toggleSongcut();
         } else if (act === 'rate' || act === 'fit') {
           var list = act === 'rate' ? el.setRateList : el.setFitList;
           collapseSubs(list.hidden ? act : '');
@@ -8332,6 +8515,36 @@
 
     /* 自动歌切：入口在设置页，面板在播放器下方。识别全部走后端。 */
     if (el.btnOpenSongcut) el.btnOpenSongcut.addEventListener('click', openSongcut);
+    if (el.scEngine) el.scEngine.addEventListener('change', function () { saveEngine(); });
+    if (el.scPlugin) el.scPlugin.addEventListener('change', function () { saveEngine('plugin'); });
+    if (el.scPluginPick) el.scPluginPick.addEventListener('click', function () {
+      if (el.scPlugin && el.scPlugin.disabled) return;      // 内置模式下按钮是禁用的
+      var cur = (el.scPlugin && el.scPlugin.value || '').trim()
+        || ((scEngines && scEngines.plugin) || '');
+      var start = cur && /\.py$/i.test(cur) ? cur.replace(/[\\/][^\\/]+$/, '') : cur;
+      fsOpen(start, function (dir) {
+        // 选完文件夹即生效：切到插件模式 + 落库（不用再点别的）
+        if (el.scPlugin) el.scPlugin.value = dir;
+        saveEngine('plugin', dir);
+      });
+    });
+    // ⚠️ 不能在这里直接 loadEngines()：这一段在 el 还没填充之前执行，
+    //    el.scEngine 是 undefined，函数会静默返回（实测下拉停在默认值、路径框空白）。
+    //    改到「设置页第一次打开」时再拉。
+    // 首页入口：一键直达。openSongcut(true) 在没有旧结果时直接开始识别。
+    if (el.btnAutoSongcut) el.btnAutoSongcut.addEventListener('click', function () {
+      openSongcut(true);
+    });
+    // 影院模式下的同一入口（那时 #view-live 的动作行不显示，只剩这一栏）
+    // ⚠️ 影院模式下面板本身是 display:none（body.theater .chapters-panel{display:none}），
+    //    不先退回普通视图就会出现「点了按钮什么都没有」——「保存片段」也是这么做的。
+    if (el.btnStripSongcut) el.btnStripSongcut.addEventListener('click', function () {
+      if (document.body.classList.contains('theater')) {
+        var th = document.getElementById('btn-theater');
+        if (th) th.click();
+      }
+      openSongcut(true);
+    });
     bindRecorder();
     if (el.scRun) el.scRun.addEventListener('click', scStart);
     /* 自动歌切：高强度识别的勾选状态记在本机（默认关） */
@@ -8844,6 +9057,7 @@
     syncPlayOptions();
     syncSound();
     syncSkip();
+    syncSetRows();
     runPendingPlay();          // 用户刚才可能在清单到位之前就点了播放
 
     var h = parseInt(state.horizon, 10);
@@ -10757,6 +10971,14 @@
       btnOpenChapters: document.getElementById('btn-open-chapters'),
       btnOpenMark: document.getElementById('btn-open-mark'),
       btnOpenSongcut: document.getElementById('btn-open-songcut'),
+      scEngine: document.getElementById('sc-engine'),
+      scPlugin: document.getElementById('sc-plugin'),
+      scPluginRow: document.getElementById('sc-plugin-row'),
+      scPluginPick: document.getElementById('sc-plugin-pick'),
+      scEngineNote: document.getElementById('sc-engine-note'),
+      scPluginList: document.getElementById('sc-plugin-list'),
+      btnAutoSongcut: document.getElementById('btn-auto-songcut'),
+      btnStripSongcut: document.getElementById('btn-strip-songcut'),
       songcutPanel: document.getElementById('songcut-panel'),
       songcutSub: document.getElementById('songcut-sub'),
       songcutNote: document.getElementById('songcut-note'),
