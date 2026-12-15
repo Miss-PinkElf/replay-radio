@@ -1224,7 +1224,7 @@ def urlopen(req, timeout, ctx=None):
 # ---------------------------------------------------------------- 版本更新
 # 检查只请求 GitHub Releases API（失败再退官网 version.json）；下载与替换 EXE
 # 全部由用户点了「立即更新」之后才发生 —— 启动时绝不自动下载、安装或重启。
-APP_VERSION = "1.9.65"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
+APP_VERSION = "1.9.70"     # 与 build_exe.py:APP_VERSION / site/index.html:VERSION 同步
 UPDATE_REPO = "DcC176/replay-radio"
 UPDATE_API = "https://api.github.com/repos/%s/releases/latest" % UPDATE_REPO
 UPDATE_LIST_API = "https://api.github.com/repos/%s/releases?per_page=20" % UPDATE_REPO
@@ -3256,6 +3256,7 @@ REC_LOCK = threading.Lock()
 RC_RT = {}       # room -> 运行态（内存，不落盘）
 RC_PROC = {}     # room -> Popen
 RC_DM = {}       # room -> {"stop": Event, "thread": Thread, "xml": path}
+RC_ERRF = {}     # room -> ffmpeg stderr 文件句柄（写 <输出>.ffmpeg.log，进程结束时关）
 RC_LOG = []      # [{t, room, name, msg, lv}]
 RC_LOOP = {"thread": None}
 RC_EXITING = [0.0]      # >0 = 页面已关闭、正在等录制收尾（此时不再开新录制）
@@ -4330,6 +4331,16 @@ def _rc_qn(doc):
     return doc["settings"].get("qn") or RC_QN
 
 
+def _rc_close_errf(room):
+    """关掉这一路 ffmpeg 的 stderr 文件。进程可能已经被 tick 清掉，所以按 room 查。"""
+    f = RC_ERRF.pop(str(room), None)
+    if f is not None:
+        try:
+            f.close()
+        except Exception:
+            pass
+
+
 def _rc_kill(room, why="", rotate=False):
     """停掉这一路的 ffmpeg。
 
@@ -4342,6 +4353,7 @@ def _rc_kill(room, why="", rotate=False):
     """
     room = str(room)
     p = RC_PROC.pop(room, None)
+    _rc_close_errf(room)
     rt = _rc_rt(room)
     _rc_dm_stop(room, 2.0)
     if p is not None:
@@ -4422,15 +4434,31 @@ def _rc_launch(doc, r):
             extra += ["-fflags", "+genpts+discardcorrupt"]
         if st["repairGlitch"]:
             extra += ["-err_detect", "ignore_err"]
-    cmd = [ff, "-hide_banner", "-loglevel", "error"] + extra + [
+    # 日志级别提到 info 且**写进文件**：录出 0 KB 时唯一能看的就是 ffmpeg 自己的
+    # 一句话（-138 / TLS reset / 404），以前 stderr 直接 DEVNULL，等于把证据扔了。
+    # 写在输出旁边（<输出>.ffmpeg.log），和录制文件同进同出。
+    logp = out + ".ffmpeg.log"
+    try:
+        errf = open(logp, "wb")
+    except OSError:
+        errf = None
+    cmd = [ff, "-hide_banner", "-loglevel", "info"] + extra + [
            # 断线自动重连：B 站 FLV 拉流偶尔会断，ffmpeg 自己接得上就不用重启进程
            "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
            "-headers", hdr,
            "-i", play["url"], "-c", "copy", "-f", "flv", "-y", out]
-    p = subprocess.Popen(cmd, stdin=subprocess.PIPE,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL,
+                             stderr=errf if errf is not None else subprocess.DEVNULL)
+    except Exception:
+        if errf is not None:
+            errf.close()
+        raise
     with REC_LOCK:
         RC_PROC[room] = p
+        if errf is not None:
+            RC_ERRF[room] = errf
     rt.update(state="recording", since=now, file=out, bytes=0, error="", pid=p.pid,
               next=0, living=True, segNo=seg_no, liveTitle=info.get("title") or "",
               title=info.get("title") or rt.get("title"), area=info.get("area") or "",
@@ -4517,6 +4545,7 @@ def _rc_tick():
                         pass
                 continue
             RC_PROC.pop(room, None)
+            _rc_close_errf(room)
             live_n = max(0, live_n - 1)
             rc = p.returncode
             # 流不稳的直播间会「连上—断—再连」，每次只落几百 KB。若不退避，
@@ -4534,8 +4563,11 @@ def _rc_tick():
             back = min(90, 6 * max(1, int(rt.get("tinyN") or 0)))
             rt.update(state="waiting" if r["enabled"] else "idle", pid=0, since=0)
             rt["next"] = now + back
-            _rc_log("录制进程结束（退出码 %s，%.0f KB）%s" % (
-                rc, got / 1024.0, "，%d 秒后重试" % back if r["enabled"] else ""),
+            _rc_log("录制进程结束（退出码 %s，%.0f KB）%s%s" % (
+                rc, got / 1024.0, "，%d 秒后重试" % back if r["enabled"] else "",
+                # 非零退出 / 空文件时把日志路径一并给出，用户不用自己翻目录
+                ("；ffmpeg 日志：" + (rt.get("file") or "") + ".ffmpeg.log")
+                if (rc or got < 1024 * 1024) else ""),
                 room, r.get("name"), "warn" if rc or got < 1024 * 1024 else "info")
             _rc_webhook(doc, "SessionEnded", {
                 "RoomId": int(room) if room.isdigit() else 0,
@@ -4577,9 +4609,18 @@ def _rc_tick():
         rt["area"] = info.get("area") or rt.get("area") or ""
         rt["living"] = info["living"]
         if not info["living"]:
+            # 「一次查不到在播」不等于下播（v1.9.67）：B 站 get_info 有 CDN 缓存，
+            # 主播切码率/短暂断流的瞬间常返回 live_status=0/2，下一次又变回 1。
+            # 以前一次就转 waiting，卡片在「录制中 ↔ 等待开播」之间来回跳，
+            # 观感就是「录播反复暂停/重启」。改成**连续 2 次（≈8 秒）才认下播**。
+            rt["offN"] = int(rt.get("offN") or 0) + 1
+            if rt["offN"] < 2:
+                rt["next"] = now + 2.0       # 2 秒后复核，别等到 45 秒
+                continue
             rt.update(state="waiting", error="")
             rt["next"] = now + RC_POLL
             continue
+        rt["offN"] = 0
         if skip_re is not None and skip_re.search(info["title"] or ""):
             rt.update(state="waiting", error="标题命中跳过规则")
             rt["next"] = now + RC_POLL
@@ -6080,6 +6121,25 @@ _LIVE_URL_FAIL = {}            # room -> (ts, msg)
 LIVE_URL_FAIL_TTL = 30.0
 
 
+def _live_flv_ok(url, room, timeout=6.0):
+    """这个 CDN 节点到底能不能拉？只读 FLV 头（3 字节）就断。
+
+    为什么不直接信任 durl[0]：playUrl 会按地区和调度给若干节点，**顺序不代表可用性**。
+    实测（2026-12-14，房间 23556784 / 462）第一个节点 cn-jsnj-fx-02-0X 对这两个房间
+    TLS 一律被重置（ffmpeg 退出码 -10054 / 3221225786），而同一份 durl 里的
+    d1--cn-gotcha0Xb 直连正常 —— 只取 durl[0] 的结果就是永远录出 0 KB、每 6 秒重试一次。
+    """
+    try:
+        req = urllib.request.Request(url, headers={
+            "User-Agent": UA,
+            "Referer": "https://live.bilibili.com/%s" % room,
+            "Accept": "*/*"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read(3) == b"FLV"
+    except Exception:
+        return False
+
+
 def live_play_url(room, qn):
     """取直播 FLV 地址（room/v1/Room/playUrl，不需要签名）。
 
@@ -6109,9 +6169,21 @@ def live_play_url(room, qn):
         if d.get("code") != 0:
             raise RuntimeError("B 站返回 code=%s" % d.get("code"))
         data = d.get("data") or {}
-        media = ((data.get("durl") or [{}])[0]).get("url") or ""
-        if not media:
+        # 收集**全部**节点（去重），再挑第一个能读 FLV 头的 —— 见 _live_flv_ok 的实测。
+        urls = []
+        for dd in (data.get("durl") or []):
+            u = dd.get("url") if isinstance(dd, dict) else None
+            if u and u not in urls:
+                urls.append(u)
+        if not urls:
             raise RuntimeError("没有取到直播流地址（可能刚下播）")
+        media = urls[0]
+        for u in urls:
+            if _live_flv_ok(u, room):
+                media = u
+                break
+        # 全都不通也照样返回第一个：让 ffmpeg 自己报出真实原因，
+        # 这里不提前判死（有些节点只允许 ffmpeg 的 UA/握手指纹）。
     except Exception as e:
         _LIVE_URL_FAIL[room] = (time.time(), str(e)[:60])
         if stale:
@@ -6119,7 +6191,7 @@ def live_play_url(room, qn):
             old["stale"] = True
             return old
         raise
-    c = {"at": now, "qn": qn, "url": media,
+    c = {"at": now, "qn": qn, "url": media, "urls": urls,
          "current_qn": data.get("current_qn") or qn,
          "qualities": [{"qn": q["qn"], "desc": q["desc"]}
                        for q in (data.get("quality_description") or [])]}
@@ -9743,11 +9815,29 @@ def _chat_parse_nested(sid, payload):
                 j = json.loads(payload[off + 16:off + ln].decode("utf-8", "replace"))
                 cmd = str(j.get("cmd") or "")
                 # B 站主动推的开播/下播：拿到就记下来，供 /api/status/board 直接使用
-                if cmd in ("LIVE", "PREPARING"):
+                #
+                # ⚠️ PREPARING 不等于下播（v1.9.67 修）：主播切码率、断流重连、
+                #    开场前的探路推流都会推 PREPARING，紧接着又是 LIVE。以前这里
+                #    一律写 living=False，而 board 又优先用 WS（3 分钟新鲜期），
+                #    于是状态在「直播中 ↔ 未开播」之间反复横跳 —— 这正是
+                #    「开播状态忽有忽无、录播跟着暂停/重启」的来源。
+                #    现在 PREPARING 只记 preparing 标记，living 沿用上一次已知值。
+                if cmd in ("LIVE", "PREPARING", "LIVE_END"):
                     rid = str(j.get("roomid") or cur_room())
                     with CHAT_LOCK:
-                        LIVE_WS[rid] = {"living": cmd == "LIVE",
-                                        "title": str(j.get("title") or ""),
+                        prev = LIVE_WS.get(rid) or {}
+                        if cmd == "LIVE":
+                            living = True
+                        elif cmd == "LIVE_END":
+                            living = False
+                        else:                       # PREPARING：流未就绪，主播没下播
+                            living = prev.get("living")
+                            if living is None:
+                                living = True       # 从没见过状态时按「在播」算，
+                                                    # 避免开场那几秒被报成「未开播」
+                        LIVE_WS[rid] = {"living": living,
+                                        "preparing": cmd == "PREPARING",
+                                        "title": str(j.get("title") or "") or prev.get("title", ""),
                                         "at": time.time()}
                 data = j.get("data") if isinstance(j.get("data"), dict) else {}
                 if cmd.startswith("SUPER_CHAT_MESSAGE") \
@@ -10699,7 +10789,9 @@ def build_programs():
             "like": stat.get("like", 0),
             "cover": cm.to_https(detail.get("pic", "")),
             "thumb": cm.thumb(detail.get("pic", ""), "320w_200h_1c.webp"),
-            "url": "https://www.bilibili.com/video/%s" % bvid,
+            # 统一成 B 站标准形态（带尾斜杠）：与浏览器里 B 站自己跳转后的地址一致，
+            # 分享链接额外带的 `?vd_source=` 只是来源追踪，B 站不要求（v1.9.69 实测）。
+            "url": "https://www.bilibili.com/video/%s/" % bvid,
             "dm_total": video_dm,
             "dm_per_hour": round(video_dm / (total_dur / 3600.0), 1) if total_dur else 0,
         })
@@ -11799,6 +11891,32 @@ def _programs_rebuild(sid, st):
             _PROGRAMS_BUILDING.pop(sid, None)
 
 
+def _programs_fix_urls(d):
+    """把清单里的 url 统一成 B 站标准形态（带尾斜杠）。
+
+    bvid 是权威值，url 只是它的派生显示 —— 磁盘缓存/进程缓存里可能存着旧格式
+    （无尾斜杠），而前端与「打开到浏览器」要的是一致的标准地址，所以出口处顺手修正。
+    """
+    if not isinstance(d, dict) or not d.get("programs"):
+        return d
+    progs = []
+    changed = False
+    for p in d["programs"]:
+        bv = str((p or {}).get("bvid") or "")
+        want = ("https://www.bilibili.com/video/%s/" % bv
+                if re.fullmatch(r"BV[0-9A-Za-z]{10}", bv) else "")
+        if want and p.get("url") != want:
+            p = dict(p)
+            p["url"] = want
+            changed = True
+        progs.append(p)
+    if not changed:
+        return d
+    out = dict(d)
+    out["programs"] = progs
+    return out
+
+
 def api_programs(refresh=False, hard=False):
     """GET /api/programs?[refresh=1][&hard=1] —— 回放清单。
 
@@ -11867,7 +11985,7 @@ def api_programs(refresh=False, hard=False):
                         threading.Thread(target=_programs_rebuild, args=(sid, st),
                                          daemon=True).start()
                         out["refreshing"] = True
-        return 200, out
+        return 200, _programs_fix_urls(out)
 
     # 一份都没有：只能同步抓（首次访问该主播，避免不了等一次）
     with _PROGRAMS_BUILD_LOCK:
@@ -12013,6 +12131,58 @@ BOARD_TTL = 12.0               # 「主播状态」快照有效期（秒）
 BOARD_REFRESH_GAP = 5.0        # 手动刷新的最小间隔（秒）
 
 
+VIDEO_ALIVE_TTL = 600.0          # 一条视频「还在不在」10 分钟够用
+_VIDEO_ALIVE = {}                # bvid -> (at, "ok"|"gone"|"unknown")
+VIDEO_GONE_CODES = (-404, -403, 62002, 62004)   # 不存在 / 私有 / 不可见 / 审核中
+
+
+def api_video_alive(bvids):
+    """批量问「这些投稿在 B 站还打不打得开」。
+
+    为什么需要它：「主播状态 → 最新回放」里的链接是直达 B 站的，而清单可能有
+    两种情况已经失效 —— ① 离线快照是旧的，那一期后来被 UP 删了/转私有；
+    ② 合集里被 UP 单独下架。点过去就是「啊叻？视频不见了？」（实测过：
+    BV1sK1LzZEDh 与真实号 BV1Sk1LzZEDh 只差大小写，B 站 bvid **区分大小写**，
+    差一个字母就是另一个不存在的视频）。
+    所以点之前先校验，失效的直接不给跳，而不是把人送到 404 页面。
+
+    ⚠️ 只有明确的「不可见」才判 gone；网络错误 / 412 限流一律 unknown ——
+       限流时误判成「视频没了」比不判更糟（用户会以为稿子被删了）。
+    """
+    now = time.time()
+    out = {}
+    todo = []
+    for bv in bvids:
+        bv = str(bv or "").strip()
+        if not bv:
+            continue
+        hit = _VIDEO_ALIVE.get(bv)
+        if hit and now - hit[0] < VIDEO_ALIVE_TTL:
+            out[bv] = hit[1]
+        else:
+            todo.append(bv)
+    todo = todo[:12]                                    # 面板只显示 3 条，留余量
+
+    def one(bv):
+        try:
+            d = bili_get("https://api.bilibili.com/x/web-interface/view?bvid=%s" % bv,
+                         "https://www.bilibili.com/video/%s" % bv)
+            code = int(d.get("code") or 0)
+        except Exception:
+            return bv, "unknown"
+        if code == 0:
+            return bv, "ok"
+        return bv, ("gone" if code in VIDEO_GONE_CODES else "unknown")
+
+    if todo:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(4, len(todo))) as ex:
+            for bv, st in ex.map(one, todo):
+                _VIDEO_ALIVE[bv] = (now, st)
+                out[bv] = st
+    return 200, {"ok": True, "status": out}
+
+
 def api_status_board(refresh=False):
     """右下角「主播状态」弹窗的数据源。
 
@@ -12050,7 +12220,12 @@ def api_status_board(refresh=False):
     ws = None if refresh else live_ws_hit()
     if ws:
         prev = (hit or {}).get("live") or {}
-        base = {"living": bool(ws.get("living")), "mid": cur_mid(), "room_id": cur_room(),
+        wsl = ws.get("living")
+        # WS 只说「准备中」时没有确定的开播值（None）：沿用上一次 HTTP 的结论，
+        # 绝不把 None 当 False —— 那会让「直播中」的胶囊瞬间变成「未开播」。
+        live_ok = bool(wsl) if wsl is not None else bool(prev.get("living"))
+        base = {"living": live_ok, "preparing": bool(ws.get("preparing")),
+                "mid": cur_mid(), "room_id": cur_room(),
                 "title": ws.get("title") or prev.get("title") or "",
                 "url": "https://live.bilibili.com/%s" % cur_room()}
         # 封面/分区/开播时长这些 WS 不推，沿用上一次 HTTP 的结果，别把弹窗搞秃
@@ -12307,6 +12482,9 @@ class Handler(SimpleHTTPRequestHandler):
         if parsed.path == "/api/programs":
             code, obj = api_programs("refresh" in q, "hard" in q)
             return self._json(code, obj)
+        if parsed.path == "/api/video/alive":
+            bvs = ",".join(q.get("bvids") or q.get("bvid") or []).split(",")
+            return self._json(*api_video_alive(bvs))
         if parsed.path == "/api/segments/status":
             return self._json(*api_segments_status())
         if parsed.path == "/api/protocol":

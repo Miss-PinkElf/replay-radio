@@ -6162,7 +6162,11 @@
     }
     html += '<div class="status-live-main">'
       + '<div class="status-live-row">'
-      + '<span class="status-pill' + (on ? ' on' : '') + '">' + (on ? '直播中' : '未开播')
+      /* 「准备中」= B 站推了 PREPARING（切码率/断流重连/开场探路）。
+         它**不是未开播**：以前后台把 PREPARING 写成 living=False，胶囊就在
+         「直播中 ↔ 未开播」之间跳（v1.9.67 后端已修，这里补一句话说清状态）。 */
+      + '<span class="status-pill' + (on ? ' on' : '') + '">'
+      + (on ? (live.preparing ? '准备中' : '直播中') : '未开播')
       + '</span><span>' + esc(live.uname || 'UP 主') + '</span></div>';
     if (on) {
       if (live.title) html += '<div class="status-live-title">' + esc(live.title) + '</div>';
@@ -6187,7 +6191,11 @@
         + '<div class="status-block-h">最新回放</div>';
       recent.forEach(function (p) {
         var isNew = seen > 0 && p.pubdate > seen;
-        html += '<a class="status-item" href="' + esc(p.url) + '" target="_blank" rel="noopener">'
+        /* 整条点击 = **在本站播这一期**（v1.9.70 按用户要求回到这个形态）。
+           bvid 就在清单里，站内播放不依赖 B 站那边还能不能打开；
+           面板打开时仍会校验一次可见性，失效的只置灰 + 说明，不影响站内播放。 */
+        html += '<div class="status-item" data-bvid="' + esc(p.bvid) + '" role="button" tabindex="0"'
+          + ' title="在本站播放这一期">'
           + '<img class="status-item-thumb" src="' + esc(thumbSrc(p, '240w_150h_1c.webp')) + '" alt="" '
           + 'loading="lazy">'
           + '<div class="status-item-main">'
@@ -6195,7 +6203,7 @@
           + (isNew ? '<span class="status-new">新</span>' : '') + '</div>'
           + '<div class="status-item-meta">' + esc(p.category) + ' · '
           + esc(relDay(p.pubdate)) + ' · ' + len2(p) + '</div>'
-          + '</div></a>';
+          + '</div></div>';
       });
       html += '</div>';
     }
@@ -6209,6 +6217,7 @@
 
     el.statusBody.innerHTML = html;
     bindFaceFallback(el.statusBody);
+    bindStatusItems(recent);
     el.statusLoading.hidden = true;
 
     // 底部：取数时间 + 空间入口
@@ -6222,6 +6231,62 @@
     if (d.live) living = !!d.live.living;
     el.statusFab.classList.toggle('living', living);
     el.statusFabDot.hidden = !(hasNewContent() || living);
+  }
+
+  /* 「最新回放」条目：整条点击 = 站内播这一期（点之前先收起面板）。
+     顺带问一次 B 站这几期还可见否 —— 失效的只置灰并在小字里说明，
+     **不影响站内播放**（站内播的是我们自己取的流，不依赖那条外链）。 */
+  function bindStatusItems(list) {
+    if (!el.statusBody) return;
+    var items = el.statusBody.querySelectorAll('.status-item[data-bvid]');
+    [].forEach.call(items, function (it) {
+      var go = function (e) {
+        var bvid = it.getAttribute('data-bvid');
+        if (!bvid) return;
+        e && e.preventDefault && e.preventDefault();
+        statusClose();
+        /* 在歌单 / 直播间 / 监控室 / 设置页点它时，播放器是别人的（applyPlayer 会 return），
+           所以先切回回放页、并让地址栏跟上（否则刷新又回到原板块）。 */
+        if (state.view !== 'live') {
+          try { if (location.hash !== '#/live') location.hash = '#/live'; } catch (e2) { /* 忽略 */ }
+          if (typeof setView === 'function') setView('live');
+        }
+        playProgram(bvid);
+      };
+      it.addEventListener('click', go);
+      it.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') go(e);
+      });
+    });
+    var bvs = (list || []).map(function (p) { return p.bvid; }).filter(Boolean);
+    if (!bvs.length) return;
+    fetch('/api/video/alive?bvids=' + encodeURIComponent(bvs.join(',')))
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        var st = (d && d.status) || {};
+        Object.keys(st).forEach(function (bv) {
+          var it = el.statusBody.querySelector('.status-item[data-bvid="' + bv + '"]');
+          if (!it) return;
+          if (st[bv] !== 'gone') {
+            // unknown（限流/断网）：**不动链接**，只是把「没确认」说清楚，
+            // 免得用户点进去才发现打不开，又以为是链接格式的问题
+            if (st[bv] === 'unknown') {
+              var m0 = it.querySelector('.status-item-meta');
+              if (m0 && m0.textContent.indexOf('未能确认') < 0) {
+                m0.textContent += ' · 未能确认 B 站是否可见';
+              }
+            }
+            return;
+          }
+          it.classList.add('is-gone');
+          it.title = '这一期在 B 站已不可见，仍可在本站播放';
+          var meta = it.querySelector('.status-item-meta');
+          if (meta && meta.textContent.indexOf('已不可见') < 0) {
+            meta.textContent += ' · B 站已不可见';
+          }
+        });
+      })
+      .catch(function () { /* 校验失败不影响外链本身 */ });
   }
 
   function len2(p) {
